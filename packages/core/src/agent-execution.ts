@@ -9,7 +9,7 @@ import { createAgentSession, createCodemodeExtension, createMcpExtension, create
 import type { ExtensionContext, ModelRegistry, ToolDefinition } from "@earendil-works/pi-coding-agent";
 type HerdrModelContext = { readonly model: ExtensionContext["model"]; readonly modelRegistry: ModelRegistry | undefined };
 type AgentMessage = { role: string; content?: unknown; stopReason?: string; errorMessage?: string; usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: { total: number } } };
-import { strictCostModel, strictCostStream, type StrictCostSessionConfig } from "./strict-cost-openai.js";
+import { strictCostModelFor, strictCostStream, type StrictCostSessionConfig } from "./strict-cost-openai.js";
 type LocalSessionShutdownReason = "quit" | "resume";
 export interface PiSession {
   readonly sessionId: string;
@@ -390,7 +390,7 @@ async function createLocalPiSessionHandle(input: SessionInput, sessionStartEvent
   }
   const providerFailures = flushExtensionProviders(resourceLoader, modelRuntime);
   await modelRuntime.refresh({ allowNetwork: false });
-  const model = strictCost ? strictCostModel : modelRuntime.getModel(input.model.provider, input.model.model);
+  const model = strictCost ? strictCostModelFor(strictCost.options.provider) : modelRuntime.getModel(input.model.provider, input.model.model);
   if (!model) {
     // A provider that failed to register is the likeliest reason its models are
     // missing, so the failure travels with the complaint rather than being
@@ -1000,8 +1000,9 @@ export class WorkflowAgentExecutor {
     if (options.timeoutMs !== undefined && options.timeoutMs !== null && (!Number.isInteger(options.timeoutMs) || options.timeoutMs <= 0)) throw new WorkflowError("INVALID_METADATA", "timeoutMs must be null or a positive integer");
     let resolved = this.resolve(options);
     const strictCost = this.root.strictCost;
+    const strictModel = strictCostModelFor(strictCost?.options.provider);
     if (strictCost && (this.transport !== localAgentTransport || options.parent || options.sessionPath || options.retries ||
-      resolved.model.provider !== strictCostModel.provider || resolved.model.model !== strictCostModel.id ||
+      resolved.model.provider !== strictModel.provider || resolved.model.model !== strictModel.id ||
       resolved.tools.length || customTools.length || options.extensions?.length || options.skills?.length)) {
       throw new WorkflowError("COST_PROVENANCE_UNAVAILABLE", "Strict estimated cost requires the approved local model, no external agent tools or extensions, and no replay or retry");
     }

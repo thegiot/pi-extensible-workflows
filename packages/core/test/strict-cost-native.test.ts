@@ -7,28 +7,36 @@ import workflowExtension from "../src/host.js";
 import { RunStore, listRunIds } from "../src/persistence.js";
 import { STRICT_COST_MODEL } from "../src/strict-cost.js";
 import type { StrictCostOpenAI } from "../src/strict-cost-openai.js";
+import { object } from "../src/utils.js";
 import { testExtensionApi, testExtensionContextFor } from "./support.js";
 type TestTool = Parameters<NonNullable<NonNullable<Parameters<typeof testExtensionApi>[0]>["registerTool"]>>[0];
 
-function sse(turn: number, content: "text" | "result", complete: boolean): Response {
-  const base = { id: `chatcmpl-fixture-${String(turn)}`, object: "chat.completion.chunk", created: 1, model: STRICT_COST_MODEL, service_tier: "default" };
+function sse(turn: number, content: "text" | "result", complete: boolean, deepseek = false, invalidUsage = false): Response {
+  const identity = deepseek ? { model: "deepseek-flash" } : { model: STRICT_COST_MODEL, service_tier: "default" };
+  const base = { id: `chatcmpl-fixture-${String(turn)}`, object: "chat.completion.chunk", created: 1, ...identity };
+  const usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, ...(deepseek
+    ? { prompt_cache_hit_tokens: 2, prompt_cache_miss_tokens: invalidUsage ? 11 : 10, prompt_tokens_details: { cached_tokens: 2 } }
+    : { prompt_tokens_details: { cached_tokens: 2 } }) };
   const delta = content === "text" ? { content: "intermediate prose" } :
     { tool_calls: [{ index: 0, id: "fixture-result", type: "function", function: { name: "workflow_result", arguments: '{"result":"fixture complete"}' } }] };
   const chunks = [
     { ...base, choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }], usage: null },
-    { ...base, choices: [{ index: 0, delta: {}, finish_reason: content === "text" ? "stop" : "tool_calls" }], usage: null },
-    ...(complete ? [{ ...base, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, prompt_tokens_details: { cached_tokens: 2 } } }] : []),
+    { ...base, choices: [{ index: 0, delta: {}, finish_reason: content === "text" ? "stop" : "tool_calls" }],
+      usage: complete && deepseek ? usage : null },
+    ...(complete && !deepseek ? [{ ...base, choices: [], usage }] : []),
   ];
   return new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 }
 
-for (const scenario of ["admission", "repair", "missing_usage", "final_overrun", "provider_error", "cancelled", "parallel", "invalid_raw_open", "shell_refused", "stop", "shutdown"] as const) {
+for (const scenario of ["admission", "repair", "missing_usage", "final_overrun", "provider_error", "cancelled", "parallel", "invalid_raw_open", "shell_refused", "stop", "shutdown", "deepseek", "deepseek_invalid_usage"] as const) {
   void test(`offline native strict cost: ${scenario}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), "workflow-native-strict-"));
     const agentDir = join(directory, "pi");
     await mkdir(agentDir);
     const tools = new Map<string, TestTool>();
-    const context = testExtensionContextFor({ cwd: directory, headless: true, model: { provider: "openai", id: STRICT_COST_MODEL } });
+    const deepseek = scenario === "deepseek" || scenario === "deepseek_invalid_usage";
+    const context = testExtensionContextFor({ cwd: directory, headless: true,
+      model: deepseek ? { provider: "deepseek", id: "deepseek-flash" } : { provider: "openai", id: STRICT_COST_MODEL } });
     const sessionId = context.sessionManager.getSessionId();
     const controller = new AbortController();
     let calls = 0;
@@ -41,14 +49,23 @@ for (const scenario of ["admission", "repair", "missing_usage", "final_overrun",
     const dispatched = new Promise<void>((resolve) => { dispatchReady = resolve; });
     const fixtureErrors: unknown[] = [];
     const strict: StrictCostOpenAI = {
+      ...(deepseek ? { provider: "deepseek" } : {}),
       apiKey: "fixture-key",
       approvedTariff: { source: "synthetic offline tariff v1", input: 1, cacheRead: 0.5, output: 2 },
       async fetch(url, init) {
         const turn = ++calls;
         try {
-          assert.equal(url, "https://api.openai.com/v1/chat/completions");
+          assert.equal(url, deepseek ? "https://api.deepseek.com/chat/completions" : "https://api.openai.com/v1/chat/completions");
           assert.equal(init?.redirect, "error");
           assert.ok(typeof init.body === "string");
+          if (deepseek) {
+            const body: unknown = JSON.parse(init.body);
+            assert.ok(object(body));
+            assert.equal(body.model, "deepseek-flash");
+            assert.deepEqual(body.thinking, { type: "disabled" });
+            assert.equal(body.max_tokens, 512);
+            assert.equal(body.service_tier, undefined);
+          }
           const [runId] = await listRunIds(directory, sessionId, directory);
           assert.ok(runId);
           const store = new RunStore(directory, sessionId, runId, directory);
@@ -105,6 +122,7 @@ for (const scenario of ["admission", "repair", "missing_usage", "final_overrun",
           controller.abort();
           return sse(calls, "result", false);
         }
+        if (deepseek) return sse(calls, "result", true, true, scenario === "deepseek_invalid_usage");
         if (scenario === "final_overrun") return sse(calls, "result", true);
         return sse(calls, calls < 3 ? "text" : "result", scenario !== "missing_usage" || calls !== 2);
       },
@@ -135,7 +153,8 @@ for (const scenario of ["admission", "repair", "missing_usage", "final_overrun",
         return;
       }
       const operation = execute("strict", params, controller.signal, undefined, context);
-      if (scenario === "repair") await operation;
+      const successful = scenario === "repair" || scenario === "deepseek";
+      if (successful) await operation;
       else {
         const rejected = assert.rejects(operation, { code: scenario === "shell_refused" ? "SHELL_FAILED" : "BUDGET_EXHAUSTED" });
         if (scenario === "stop" || scenario === "shutdown") {
@@ -163,8 +182,8 @@ for (const scenario of ["admission", "repair", "missing_usage", "final_overrun",
       if (scenario === "parallel") assert.equal(cancelledPeer, true);
       const { run, snapshot } = await store.load();
       assert.equal(snapshot.budget?.costUsd?.requireProvenance, true);
-      assert.equal(run.state, scenario === "repair" ? "completed" : scenario === "stop" ? "stopped" : scenario === "shutdown" ? "interrupted" : "budget_exhausted");
-      if (scenario === "repair" || scenario === "final_overrun") {
+      assert.equal(run.state, successful ? "completed" : scenario === "stop" ? "stopped" : scenario === "shutdown" ? "interrupted" : "budget_exhausted");
+      if (successful || scenario === "final_overrun") {
         assert.equal(run.usage?.costProvenance?.status, "estimated");
         assert.ok(Math.abs(run.usage.costUsd - (scenario === "repair" ? 0.000051 : 0.000017)) < 1e-12);
       } else {
@@ -179,8 +198,12 @@ for (const scenario of ["admission", "repair", "missing_usage", "final_overrun",
         assert.equal((await store.loadSummary()).usage.costProvenance?.status, "unknown");
       }
       const ledger = await readFile(join(store.directory, "strict-cost.jsonl"), "utf8");
+      if (deepseek) {
+        assert.match(ledger.split("\n")[0] ?? "", /"provider":"deepseek".*"model":"deepseek-flash"/);
+        assert.deepEqual((await store.loadSummary()).usage.costProvenance, run.usage.costProvenance);
+      }
       assert.doesNotMatch(ledger, /synthesize the fixture|fixture-key|chatcmpl-fixture/);
-      if (scenario !== "repair") {
+      if (!successful) {
         await shutdown?.();
         attach(strict);
         const retry = tools.get("workflow_retry")?.execute?.bind(tools.get("workflow_retry"));

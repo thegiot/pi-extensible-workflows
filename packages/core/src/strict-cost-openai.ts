@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { isCostCount, isCostTariff, STRICT_COST_MODEL, type ApprovedCostTariff, type CostCounters, type CostSettlement, type StrictCostLedger } from "./strict-cost.js";
+import { DEEPSEEK_STRICT_COST_MODEL, isCostCount, isCostTariff, STRICT_COST_MODEL, type ApprovedCostTariff, type CostCounters, type CostSettlement, type StrictCostLedger, type StrictCostProvider } from "./strict-cost.js";
 import { WorkflowError, type CostProvenance, type WorkflowAgentSessionStats } from "./types.js";
 import { object } from "./utils.js";
 
 const BASE_URL = "https://api.openai.com/v1";
-const ENDPOINT = `${BASE_URL}/chat/completions`;
+const DEEPSEEK_MAX_OUTPUT = 512;
 const SDK_VERSION = "0.99.1";
 
 export interface StrictCostOpenAI {
@@ -16,34 +16,49 @@ export interface StrictCostOpenAI {
   readonly fetch?: typeof globalThis.fetch;
 }
 
-export function approveStrictCost(options: StrictCostOpenAI): StrictCostOpenAI {
+export type StrictCostOptions = StrictCostOpenAI & { readonly provider?: StrictCostProvider };
+
+export function approveStrictCost(options: StrictCostOptions): StrictCostOptions {
   let matchingSDKs = false;
   try {
     const entry = import.meta.resolve("@earendil-works/pi-ai");
     const packageJson: unknown = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
     matchingSDKs = VERSION === SDK_VERSION && object(packageJson) && packageJson.version === SDK_VERSION;
   } catch { /* An unidentified SDK is outside the audited scope. */ }
-  if (!matchingSDKs || !isCostTariff(options.approvedTariff) || typeof options.apiKey !== "string" || !options.apiKey.trim()) {
-    throw new WorkflowError("COST_PROVENANCE_UNAVAILABLE", "Strict cost requires an approved tariff, explicit OpenAI credentials and supported Pi SDK versions");
+  const provider: unknown = options.provider ?? "openai";
+  if (!matchingSDKs || (provider !== "openai" && provider !== "deepseek") || !isCostTariff(options.approvedTariff) || typeof options.apiKey !== "string" || !options.apiKey.trim()) {
+    throw new WorkflowError("COST_PROVENANCE_UNAVAILABLE", "Strict cost requires an approved tariff, explicit provider credentials and supported Pi SDK versions");
   }
   const { source, input, cacheRead, output } = options.approvedTariff;
-  return Object.freeze({ apiKey: options.apiKey, approvedTariff: Object.freeze({ source, input, cacheRead, output }), fetch: options.fetch ?? globalThis.fetch });
+  return Object.freeze({ provider, apiKey: options.apiKey, approvedTariff: Object.freeze({ source, input, cacheRead, output }), fetch: options.fetch ?? globalThis.fetch });
 }
 
-export const strictCostModel: Model<"openai-completions"> = {
+const openAIModel: Model<"openai-completions"> = {
   id: STRICT_COST_MODEL, name: "GPT-5.4 mini (2026-03-17)", provider: "openai", api: "openai-completions", baseUrl: BASE_URL, reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 400_000, maxTokens: 16_384,
 };
 
+const deepSeekModel: Model<"openai-completions"> = {
+  id: DEEPSEEK_STRICT_COST_MODEL, name: "DeepSeek Flash", provider: "deepseek", api: "openai-completions", baseUrl: "https://api.deepseek.com", reasoning: false, input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_000_000, maxTokens: DEEPSEEK_MAX_OUTPUT,
+  compat: { supportsStore: false, supportsDeveloperRole: false, supportsUsageInStreaming: true, maxTokensField: "max_tokens", supportsStrictMode: false },
+};
+
+export function strictCostModelFor(provider: StrictCostProvider = "openai"): Model<"openai-completions"> {
+  return provider === "deepseek" ? deepSeekModel : openAIModel;
+}
+
 export interface StrictCostSessionConfig {
-  readonly options: StrictCostOpenAI;
+  readonly options: StrictCostOptions;
   readonly ledger: StrictCostLedger;
   readonly agentId: string;
   readonly check: () => void;
   readonly signal: AbortSignal;
 }
 
-const requestKeys = new Set(["model", "messages", "tools", "n", "stream", "stream_options", "store", "max_tokens", "max_completion_tokens", "service_tier", "reasoning_effort"]);
+const openAIRequestKeys = new Set(["model", "messages", "tools", "n", "stream", "stream_options", "store", "max_tokens", "max_completion_tokens", "service_tier", "reasoning_effort"]);
+const deepSeekRequestKeys = new Set(["model", "messages", "tools", "stream", "stream_options", "max_tokens", "thinking"]);
+
 function validMessage(value: unknown): boolean {
   if (!object(value) || typeof value.role !== "string" || !["system", "developer", "user", "assistant", "tool"].includes(value.role)) return false;
   if (typeof value.content === "string") return true;
@@ -51,16 +66,22 @@ function validMessage(value: unknown): boolean {
   return value.role === "assistant" && (value.content === null || value.content === undefined) && Array.isArray(value.tool_calls);
 }
 
-function guardedBody(value: unknown): boolean {
-  return object(value) && Object.keys(value).every((key) => requestKeys.has(key)) &&
-    value.model === STRICT_COST_MODEL && value.n === 1 && value.stream === true && value.service_tier === "default" && value.reasoning_effort === "none" &&
-    value.store === false && object(value.stream_options) && value.stream_options.include_usage === true &&
+function guardedBody(value: unknown, model: Model<"openai-completions">): boolean {
+  if (!object(value)) return false;
+  const deepseek = model.provider === "deepseek";
+  const allowed = deepseek ? deepSeekRequestKeys : openAIRequestKeys;
+  const optionsValid = deepseek
+    ? isCostCount(value.max_tokens) && value.max_tokens > 0 && value.max_tokens <= DEEPSEEK_MAX_OUTPUT &&
+      object(value.thinking) && Object.keys(value.thinking).length === 1 && value.thinking.type === "disabled"
+    : value.n === 1 && value.service_tier === "default" && value.reasoning_effort === "none" && value.store === false;
+  return optionsValid && Object.keys(value).every((key) => allowed.has(key)) &&
+    value.model === model.id && value.stream === true && object(value.stream_options) && value.stream_options.include_usage === true &&
     Object.keys(value.stream_options).length === 1 && Array.isArray(value.messages) && value.messages.every(validMessage) &&
     Array.isArray(value.tools) && value.tools.length === 1 && object(value.tools[0]) && value.tools[0].type === "function" &&
     object(value.tools[0].function) && value.tools[0].function.name === "workflow_result";
 }
 
-function rawCounters(value: unknown): CostCounters | undefined {
+function openAICounters(value: unknown): CostCounters | undefined {
   if (!object(value) || !object(value.prompt_tokens_details)) return undefined;
   const { prompt_tokens: prompt, completion_tokens: output, total_tokens: total, prompt_tokens_details: promptDetails, completion_tokens_details: outputDetails } = value;
   if (!Object.keys(value).every((key) => ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details"].includes(key))) return undefined;
@@ -72,7 +93,34 @@ function rawCounters(value: unknown): CostCounters | undefined {
   return { input: prompt - cached, cacheRead: cached, output };
 }
 
+function deepSeekCounters(value: unknown): CostCounters | undefined {
+  if (!object(value)) return undefined;
+  const { prompt_tokens: prompt, completion_tokens: output, total_tokens: total,
+    prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: miss, completion_tokens_details: outputDetails,
+    prompt_tokens_details: promptDetails } = value;
+  const fields = ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    "completion_tokens_details", "prompt_tokens_details"];
+  if (!Object.keys(value).every((key) => fields.includes(key)) ||
+    !isCostCount(prompt) || !isCostCount(output) || !isCostCount(total) || !isCostCount(hit) || !isCostCount(miss) ||
+    hit + miss !== prompt || prompt + output !== total ||
+    (promptDetails != null && (!object(promptDetails) || Object.keys(promptDetails).length !== 1 || promptDetails.cached_tokens !== hit)) ||
+    (outputDetails != null && (!object(outputDetails) || !Object.entries(outputDetails).every(([key, count]) => key === "reasoning_tokens" && count === 0)))) return undefined;
+  return { input: miss, cacheRead: hit, output };
+}
+
+function hasFinalUsage(choices: unknown, deepseek: boolean): boolean {
+  if (!Array.isArray(choices)) return false;
+  if (choices.length === 0) return true;
+  if (!deepseek || choices.length !== 1) return false;
+  // DeepSeek can attach usage to the final choice instead of emitting a separate chunk.
+  const choice: unknown = choices[0];
+  return object(choice) && choice.index === 0 &&
+    (choice.finish_reason === "stop" || choice.finish_reason === "length" || choice.finish_reason === "tool_calls");
+}
+
 export function strictCostStream(config: StrictCostSessionConfig) {
+  const model = strictCostModelFor(config.options.provider);
+  const deepseek = model.provider === "deepseek";
   let cost = 0;
   let input = 0;
   let output = 0;
@@ -101,20 +149,24 @@ export function strictCostStream(config: StrictCostSessionConfig) {
       const signal = options?.signal ? AbortSignal.any([options.signal, config.signal]) : config.signal;
       try {
         config.check();
-        if (selected !== strictCostModel || signal.aborted) throw new Error("Strict cost request unavailable");
+        if (selected !== model || signal.aborted) throw new Error("Strict cost request unavailable");
         const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
-        const stream = streamSimple(strictCostModel, context, {
+        const stream = streamSimple(model, context, {
           apiKey: config.options.apiKey, signal, maxRetries: 0, cacheRetention: "none",
+          ...(deepseek ? { maxTokens: DEEPSEEK_MAX_OUTPUT } : {}),
           ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
           onPayload(payload) {
-            return object(payload) ? { ...payload, n: 1, service_tier: "default", reasoning_effort: "none" } : payload;
+            if (!object(payload)) return payload;
+            return deepseek
+              ? { ...payload, thinking: { type: "disabled" } }
+              : { ...payload, n: 1, service_tier: "default", reasoning_effort: "none" };
           },
           async fetch(url, init) {
             if (fetchAttempted) { protocolFailure("unexpected_retry"); throw new Error("Unexpected strict cost retry"); }
             fetchAttempted = true;
             let body: unknown;
             try { body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined; } catch { /* Rejected below. */ }
-            if (url !== ENDPOINT || init?.method !== "POST" || !guardedBody(body)) {
+            if (url !== `${model.baseUrl}/chat/completions` || init?.method !== "POST" || !guardedBody(body, model)) {
               failure = "request_outside_coverage";
               throw new Error("Strict cost request is outside the approved scope");
             }
@@ -144,8 +196,8 @@ export function strictCostStream(config: StrictCostSessionConfig) {
           },
           onProviderStreamEvent(event) {
             if (!object(event) || event.object !== "chat.completion.chunk" || typeof event.id !== "string" || !event.id ||
-              event.model !== STRICT_COST_MODEL || providerId !== undefined && event.id !== providerId ||
-              event.service_tier !== undefined && event.service_tier !== "default") {
+              event.model !== model.id || providerId !== undefined && event.id !== providerId ||
+              event.service_tier !== undefined && (deepseek || event.service_tier !== "default")) {
               protocolFailure("response_outside_coverage");
               return;
             }
@@ -153,7 +205,8 @@ export function strictCostStream(config: StrictCostSessionConfig) {
             if (sawUsage) { protocolFailure("unexpected_chunk_after_usage"); return; }
             if (event.usage == null) return;
             sawUsage = true;
-            if (event.service_tier !== "default" || !Array.isArray(event.choices) || event.choices.length !== 0 || !(counters = rawCounters(event.usage))) {
+            if ((!deepseek && event.service_tier !== "default") || !hasFinalUsage(event.choices, deepseek) ||
+              !(counters = deepseek ? deepSeekCounters(event.usage) : openAICounters(event.usage))) {
               protocolFailure("invalid_usage");
             }
           },
@@ -187,7 +240,7 @@ export function strictCostStream(config: StrictCostSessionConfig) {
         if (settlement?.status === "unknown") gap ??= settlement.reason;
         const errorMessage = gap ?? failure ?? "request_not_dispatched";
         const error: AssistantMessage = {
-          role: "assistant", content: [], api: strictCostModel.api, provider: strictCostModel.provider, model: strictCostModel.id,
+          role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
           timestamp: Date.now(), stopReason: "error", errorMessage: `Strict cost: ${errorMessage}`,
         };
