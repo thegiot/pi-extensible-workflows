@@ -211,7 +211,7 @@ void test("doctor cleanup reports confirmed deletion failures", async () => {
   const paths = fixture(); const now = 1_000_000_000_000;
   const failed = await makeRun(paths, "delete-failure", "completed", now);
   const originalDelete = Reflect.get(RunStore.prototype, "delete");
-  RunStore.prototype.delete = async function (confirmed: boolean): Promise<void> { void confirmed; throw new Error("simulated deletion failure"); };
+  RunStore.prototype.delete = async function (): Promise<void> { throw new Error("simulated deletion failure"); };
   try {
     const report = await doctorCleanup({ ...paths, olderThanDays: 90, yes: true, now });
     assert.equal(report.failures.length, 1);

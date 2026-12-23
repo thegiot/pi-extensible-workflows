@@ -6,7 +6,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "test": "npm run build && node --test --test-timeout=120000 --test-force-exit test/index.test.mjs",
     "prepack": "npm run build",
-    "lint": "eslint ."
+    "lint": "bun lint --no-script"
   },
   "pi": {
     "extensions": ["./dist/index.js"]
@@ -34,6 +34,6 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "0.99.1",
     "@types/node": "24.12.4",
-    "typescript": "5.9.3"
+    "typescript": "7.1.2"
   }
 }
