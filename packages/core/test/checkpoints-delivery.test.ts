@@ -245,7 +245,8 @@ void test("checkpoint contract is boolean-only and enforces UTF-8 limits", async
   assert.equal(await runWorkflow(`export const meta={name:'gate',description:'gate'}; return checkpoint({name:'ship',prompt:'Ship?',context:{sha:'abc'}});`, null, { checkpoint(input) { accepted.push(input); return false; } }).result, "rejected");
   assert.deepEqual(accepted, [{ name: "ship", prompt: "Ship?", context: { sha: "abc" } }]);
   assert.throws(() => validateCheckpoint({ name: "x", prompt: "😀".repeat(257), context: null }), /1024/);
-  assert.throws(() => validateCheckpoint({ name: "x", prompt: "ok", context: "😀".repeat(1025) }), /4096/);
+  assert.throws(() => validateCheckpoint({ name: "x", prompt: "ok", context: "😀".repeat(4097) }), /16384/);
+  assert.doesNotThrow(() => validateCheckpoint({ name: "x", prompt: "ok", context: "x".repeat(16382) }));
   assert.throws(() => validateCheckpoint({ name: "x", prompt: "ok", context: null, default: true }), /only name/);
   for (const value of [null, "checkpoint", { name: "x", prompt: "ok" }, { name: "", prompt: "ok", context: null }]) assert.throws(() => validateCheckpoint(value), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");
 });

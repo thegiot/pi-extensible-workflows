@@ -17,7 +17,7 @@ export { DEFAULT_SETTINGS, loadCodemodeToolsSetting, loadSettings, loadSettingsO
 export function validateCheckpoint(value: unknown): CheckpointInput {
   if (!object(value) || Object.keys(value).some((key) => !["name", "prompt", "context"].includes(key)) || typeof value.name !== "string" || value.name.trim() === "" || typeof value.prompt !== "string" || !jsonValue(value.context)) fail("INVALID_METADATA", "checkpoint requires only name, prompt, and JSON context");
   if (Buffer.byteLength(value.prompt) > 1024) fail("INVALID_METADATA", "checkpoint prompt exceeds 1024 UTF-8 bytes");
-  if (Buffer.byteLength(JSON.stringify(value.context)) > 4096) fail("INVALID_METADATA", "checkpoint context exceeds 4096 UTF-8 bytes");
+  if (Buffer.byteLength(JSON.stringify(value.context)) > 16384) fail("INVALID_METADATA", "checkpoint context exceeds 16384 UTF-8 bytes");
   return { name: value.name, prompt: value.prompt, context: value.context };
 }
 
