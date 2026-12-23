@@ -1,4 +1,4 @@
-import { approveStrictCost, strictCostModel, type StrictCostOpenAI } from "./strict-cost-openai.js";
+import { approveStrictCost, strictCostModelFor, type StrictCostOptions } from "./strict-cost-openai.js";
 import { StrictCostLedger, STRICT_COST_SNAPSHOT_VERSION } from "./strict-cost.js";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -298,7 +298,7 @@ async function resolveLaunchAliases(registry: WorkflowRegistryApi, staticAliases
   }
 }
 
-export default function workflowExtension(pi: WorkflowExtensionAPI, home?: string, clipboard = copyToClipboard, transport: AgentTransport = localAgentTransport, agentDir?: string, additionalSkillPaths: readonly string[] = [], strictCostOptions?: StrictCostOpenAI) {
+export default function workflowExtension(pi: WorkflowExtensionAPI, home?: string, clipboard = copyToClipboard, transport: AgentTransport = localAgentTransport, agentDir?: string, additionalSkillPaths: readonly string[] = [], strictCostOptions?: StrictCostOptions) {
   beginWorkflowExtensionLoading();
   const registry = loadingRegistry();
   const extensionAgentDir = agentDir ?? getAgentDir();
@@ -1312,9 +1312,10 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const settingsPath = workflowSettingsPath(extensionAgentDir);
       if (!ctx.model) throw new WorkflowError("UNKNOWN_MODEL", "A launching model is required");
       const budget = validateBudget(params.budget);
-      let approvedCost: StrictCostOpenAI | undefined;
+      let approvedCost: StrictCostOptions | undefined;
       if (budget?.costUsd?.requireProvenance) {
-        if (!strictCostOptions || transport !== localAgentTransport || ctx.model.provider !== strictCostModel.provider || ctx.model.id !== strictCostModel.id) {
+        const strictModel = strictCostModelFor(strictCostOptions?.provider);
+        if (!strictCostOptions || transport !== localAgentTransport || ctx.model.provider !== strictModel.provider || ctx.model.id !== strictModel.id) {
           throw new WorkflowError("COST_PROVENANCE_UNAVAILABLE", "The trusted host has no strict cost source for the selected local model");
         }
         approvedCost = approveStrictCost(strictCostOptions);
@@ -1364,7 +1365,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
           store.strictCost = await StrictCostLedger.create(store.directory, approvedCost.approvedTariff, (value) => {
             budgetRuntime.observeCost(value);
             if (budgetRuntime.hardExhausted) runController.abort();
-          });
+          }, approvedCost.provider);
         } catch {
           const error = new WorkflowError("COST_PROVENANCE_UNAVAILABLE", "Strict cost evidence storage could not be initialized");
           await store.updateState((current) => persistedFailure({ ...current, state: "failed", usage: { ...initialBudget.usage, costProvenance: { status: "unknown", reason: "evidence_unavailable" } } }, error));

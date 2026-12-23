@@ -5,6 +5,13 @@ import { WorkflowError, type CostProvenance } from "./types.js";
 import { object, SerialLane } from "./utils.js";
 
 export const STRICT_COST_SNAPSHOT_VERSION = 7;
+export const STRICT_COST_MODEL = "gpt-5.4-mini-2026-03-17";
+export const DEEPSEEK_STRICT_COST_MODEL = "deepseek-flash";
+export type StrictCostProvider = "openai" | "deepseek";
+
+function strictCostModelId(provider: StrictCostProvider): string {
+  return provider === "deepseek" ? DEEPSEEK_STRICT_COST_MODEL : STRICT_COST_MODEL;
+}
 const FILE = "strict-cost.jsonl";
 
 export interface ApprovedCostTariff {
@@ -93,10 +100,10 @@ export class StrictCostLedger {
   #sealed = false;
   private constructor(readonly path: string, readonly tariff: ApprovedCostTariff, readonly observe: (value: CostProvenance) => void) {}
 
-  static async create(directory: string, tariff: ApprovedCostTariff, observe: (value: CostProvenance) => void): Promise<StrictCostLedger> {
+  static async create(directory: string, tariff: ApprovedCostTariff, observe: (value: CostProvenance) => void, provider: StrictCostProvider = "openai"): Promise<StrictCostLedger> {
     const path = join(directory, FILE);
     const frozen = Object.freeze({ source: tariff.source, input: tariff.input, cacheRead: tariff.cacheRead, output: tariff.output });
-    await append(path, { version: 1, provider: "openai", api: "openai-completions", model: STRICT_COST_MODEL, tier: "default", tariff: frozen }, true);
+    await append(path, { version: 1, provider, api: "openai-completions", model: strictCostModelId(provider), tier: "default", tariff: frozen }, true);
     await syncDirectory(directory);
     await syncDirectory(dirname(directory));
     return new StrictCostLedger(path, frozen, observe);
@@ -164,8 +171,6 @@ export class StrictCostLedger {
   }
 }
 
-export const STRICT_COST_MODEL = "gpt-5.4-mini-2026-03-17";
-
 function decodeEntry(value: unknown): Entry | undefined {
   if (!object(value) || typeof value.id !== "string") return undefined;
   if (value.kind === "intent" && typeof value.agentId === "string") return { kind: "intent", id: value.id, agentId: value.agentId };
@@ -184,7 +189,7 @@ export async function readStrictCost(directory: string): Promise<CostProvenance>
     const lines = contents.split("\n");
     if (lines.pop() !== "") throw new Error("Incomplete strict cost record");
     const header: unknown = JSON.parse(lines.shift() ?? "");
-    if (!object(header) || header.version !== 1 || header.model !== STRICT_COST_MODEL || header.provider !== "openai" || header.api !== "openai-completions" || header.tier !== "default" || !isCostTariff(header.tariff)) throw new Error("Invalid strict cost header");
+    if (!object(header) || header.version !== 1 || (header.provider !== "openai" && header.provider !== "deepseek") || header.model !== strictCostModelId(header.provider) || header.api !== "openai-completions" || header.tier !== "default" || !isCostTariff(header.tariff)) throw new Error("Invalid strict cost header");
     const totals = new RequestTotals();
     let closed = false;
     for (const line of lines) {
