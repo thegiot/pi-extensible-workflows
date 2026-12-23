@@ -712,8 +712,7 @@ function formatAgentAccounting(accounting: AgentAccounting): string[] {
   return [`Tokens: ∑${formatAccountingValue(total)} ↑${formatAccountingValue(accounting.input)} ↓${formatAccountingValue(accounting.output)} ⇢${formatAccountingValue(accounting.cacheRead)} ⇠${formatAccountingValue(accounting.cacheWrite)}`, `Cost: ${formatCost(accounting.cost, accounting.costProvenance) || "$0.00"}`];
 }
 
-export function formatNavigatorDashboard(run: PersistedRun, checkpoints: readonly AwaitingCheckpoint[], worktrees: readonly WorktreeReference[], now = Date.now()): string {
-  void worktrees;
+export function formatNavigatorDashboard(run: PersistedRun, checkpoints: readonly AwaitingCheckpoint[], _worktrees: readonly WorktreeReference[], now = Date.now()): string {
   const done = run.agents.filter((a) => SETTLED_AGENT_STATES.has(a.state)).length;
   const totalAccounting = sumAccounting(run.agents.flatMap((a) => a.accounting ? [a.accounting] : []));
   const hasAccounting = run.agents.some((a) => a.accounting);

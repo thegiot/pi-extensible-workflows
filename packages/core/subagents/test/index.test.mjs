@@ -1,4 +1,3 @@
-/* global setTimeout, setImmediate, structuredClone */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -702,11 +701,10 @@ test("matches workflow agent detail fields and runs standalone registered and co
     hasUI: true,
     ui: {
       async custom(factory) {
-        let component;
         let finish;
         const completed = new Promise((resolve) => { finish = resolve; });
         let closed = false;
-        component = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, { matches(data, binding) { return (data === "escape" && binding === "tui.select.cancel") || data === binding; } }, (value) => { closed = true; finish(value); });
+        const component = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, { matches(data, binding) { return (data === "escape" && binding === "tui.select.cancel") || data === binding; } }, (value) => { closed = true; finish(value); });
         renders.push(component.render(140).join("\n"));
         assert.match(renders.at(-1), /Activity: read/);
         assert.match(renders.at(-1), /stalled\? 10m/);
